@@ -38,6 +38,14 @@ def _triangulate_pair(P_a: np.ndarray, P_b: np.ndarray, pts_a: np.ndarray, pts_b
     return pts_hom[:3].T
 
 
+def _reprojection_error(P: np.ndarray, pts: np.ndarray, xyz: np.ndarray) -> np.ndarray:
+    """Per-point pixel reprojection error of `xyz` (N,3) into camera P against `pts` (N,2)."""
+    xyz_h = np.hstack([xyz, np.ones((len(xyz), 1))])
+    proj = (P @ xyz_h.T).T
+    proj_xy = proj[:, :2] / proj[:, 2:3]
+    return np.linalg.norm(proj_xy - pts, axis=1)
+
+
 # ---------------------------------------------------------------------------
 # Bootstrap
 # ---------------------------------------------------------------------------
@@ -48,10 +56,23 @@ def bootstrap(
     K: np.ndarray,
     ransac_threshold: float = 0.005,
     min_inliers: int = 30,
+    max_triangulation_error: float = 5.0,
 ):
     """
     Recover relative pose and an initial 3D map from the first two keyframes.
     Camera a is the world origin. Returns (poses, points3d) or None on failure.
+
+    A point whose reprojection error against its own two founding
+    observations already exceeds `max_triangulation_error` is dropped
+    immediately -- the essential-matrix RANSAC inlier mask (`pose_mask`)
+    only checks that a correspondence is consistent with *some* rigid
+    motion, not that its triangulated depth is actually well-conditioned
+    or that the correspondence itself wasn't simply a mismatch. Points
+    seeded from a single bad correspondence otherwise stay wrong for their
+    entire lifetime in the map (later observations can't fix a point's
+    3D position unless bundle adjustment gets enough good competing
+    evidence to outweigh the bad seed), which is expensive to discover
+    only at the very end of the pipeline.
     """
     shared = sorted(obs_a.keys() & obs_b.keys())
     if len(shared) < min_inliers:
@@ -79,9 +100,17 @@ def bootstrap(
 
     P_a = K @ np.hstack([np.eye(3), np.zeros((3, 1))])
     P_b = K @ np.hstack([R, t])
-    xyz = _triangulate_pair(P_a, P_b, pts_a[inlier].reshape(-1, 2), pts_b[inlier].reshape(-1, 2))
+    inlier_pts_a = pts_a[inlier].reshape(-1, 2)
+    inlier_pts_b = pts_b[inlier].reshape(-1, 2)
+    xyz = _triangulate_pair(P_a, P_b, inlier_pts_a, inlier_pts_b)
 
-    points3d = {tid: xyz[i] for i, tid in enumerate(inlier_ids) if xyz[i, 2] > 0}
+    err_a = _reprojection_error(P_a, inlier_pts_a, xyz)
+    err_b = _reprojection_error(P_b, inlier_pts_b, xyz)
+
+    points3d = {
+        tid: xyz[i] for i, tid in enumerate(inlier_ids)
+        if xyz[i, 2] > 0 and err_a[i] <= max_triangulation_error and err_b[i] <= max_triangulation_error
+    }
     poses = {"a": (np.eye(3), np.zeros((3, 1))), "b": (R, t)}
     return poses, points3d
 
@@ -124,6 +153,7 @@ def triangulate_new(
     K: np.ndarray,
     already_have: set[int],
     min_parallax_px: float = 2.0,
+    max_triangulation_error: float = 5.0,
 ) -> dict[int, np.ndarray]:
     """Triangulate track ids visible in both keyframes but not yet in the map."""
     R_a, t_a = pose_a
@@ -148,11 +178,14 @@ def triangulate_new(
     P_b = K @ np.hstack([R_b, t_b.reshape(3, 1)])
     xyz = _triangulate_pair(P_a, P_b, pts_a, pts_b)
 
+    err_a = _reprojection_error(P_a, pts_a, xyz)
+    err_b = _reprojection_error(P_b, pts_b, xyz)
+
     good = {}
     for i, tid in enumerate(shared):
         z_a = (R_a @ xyz[i] + t_a.ravel())[2]
         z_b = (R_b @ xyz[i] + t_b.ravel())[2]
-        if z_a > 0 and z_b > 0:
+        if z_a > 0 and z_b > 0 and err_a[i] <= max_triangulation_error and err_b[i] <= max_triangulation_error:
             good[tid] = xyz[i]
     return good
 
