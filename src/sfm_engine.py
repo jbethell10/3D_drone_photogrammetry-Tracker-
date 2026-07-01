@@ -161,6 +161,44 @@ def triangulate_new(
 # High-level entry point
 # ---------------------------------------------------------------------------
 
+def choose_bootstrap_pair(
+    keyframes: list[dict],
+    K: np.ndarray,
+    ransac_threshold: float = 0.005,
+    min_bootstrap_inliers: int = 30,
+    search_window: int = 6,
+):
+    """
+    Try bootstrapping keyframes[0] against each of the next `search_window`
+    keyframes and keep whichever pair triangulates the most inlier points.
+
+    Blindly bootstrapping from keyframes[0]/[1] risks a narrow-baseline pair
+    (adjacent keyframes can be only a few degrees apart) -- triangulation
+    from a narrow baseline is poorly conditioned (rays are nearly parallel,
+    so depth is highly uncertain), and that uncertainty doesn't show up
+    until later keyframes far from the bootstrap pair try to resection
+    against it and fail. Inlier count after bootstrap's own RANSAC is a
+    simple, principled proxy for "this pair had enough shared, reliable
+    geometry" -- both insufficient parallax and insufficient overlap
+    suppress it.
+
+    Returns (j, boot_poses, points3d) for the winning second-keyframe index
+    `j`, or None if no candidate pair bootstraps successfully.
+    """
+    best = None
+    for j in range(1, min(search_window, len(keyframes) - 1) + 1):
+        boot = bootstrap(
+            keyframes[0]["obs"], keyframes[j]["obs"], K,
+            ransac_threshold=ransac_threshold, min_inliers=min_bootstrap_inliers,
+        )
+        if boot is None:
+            continue
+        _, points3d = boot
+        if best is None or len(points3d) > len(best[2]):
+            best = (j, boot[0], points3d)
+    return best
+
+
 def run_incremental_sfm(
     keyframes: list[dict],
     K: np.ndarray,
@@ -168,36 +206,45 @@ def run_incremental_sfm(
     min_bootstrap_inliers: int = 30,
     min_pnp_inliers: int = 20,
     min_parallax_px: float = 2.0,
-) -> tuple[dict[int, tuple[np.ndarray, np.ndarray]], dict[int, np.ndarray]]:
+    bootstrap_search_window: int = 6,
+) -> tuple[dict[int, tuple[np.ndarray, np.ndarray]], dict[int, np.ndarray], tuple[int, int]]:
     """
     Register every keyframe's pose and build the 3D map.
 
     Each keyframe dict is {"idx": frame_idx, "obs": {track_id: (x, y)}}.
-    Returns (poses, points3d), both keyed by frame_idx / track_id.
+    Returns (poses, points3d, bootstrap_pair_idx) -- poses/points3d keyed by
+    frame_idx / track_id, bootstrap_pair_idx is the (frame_idx, frame_idx)
+    pair actually used to bootstrap (needed by callers that fix those two
+    cameras during bundle adjustment).
     """
     if len(keyframes) < 2:
         raise RuntimeError("Need at least 2 keyframes to run SfM.")
 
-    print("[sfm_engine] Bootstrapping from keyframes 0 and 1 ...")
-    boot = bootstrap(
-        keyframes[0]["obs"], keyframes[1]["obs"], K,
-        ransac_threshold=ransac_threshold, min_inliers=min_bootstrap_inliers,
+    print(f"[sfm_engine] Searching keyframes 1..{min(bootstrap_search_window, len(keyframes)-1)} "
+          f"for the best bootstrap partner for keyframe 0 ...")
+    best = choose_bootstrap_pair(
+        keyframes, K, ransac_threshold=ransac_threshold,
+        min_bootstrap_inliers=min_bootstrap_inliers, search_window=bootstrap_search_window,
     )
-    if boot is None:
+    if best is None:
         raise RuntimeError(
-            "Bootstrap failed -- the first two keyframes don't have enough "
-            "reliable parallax/matches. Try a slower orbit or lower --min-parallax."
+            "Bootstrap failed -- no keyframe in the search window had enough "
+            "reliable parallax/matches with keyframe 0. Try a slower orbit or lower --min-parallax."
         )
-    boot_poses, points3d = boot
+    j, boot_poses, points3d = best
+    print(f"  Chose keyframe {j + 1} as bootstrap partner (frame {keyframes[j]['idx']}): "
+          f"{len(points3d)} initial map points.")
 
     poses = {
         keyframes[0]["idx"]: boot_poses["a"],
-        keyframes[1]["idx"]: boot_poses["b"],
+        keyframes[j]["idx"]: boot_poses["b"],
     }
-    print(f"  Bootstrap ok: {len(points3d)} initial map points.")
+    bootstrap_pair_idx = (keyframes[0]["idx"], keyframes[j]["idx"])
 
-    last_good = 1  # index into `keyframes` of the most recently registered keyframe
-    for i in range(2, len(keyframes)):
+    last_good = j  # index into `keyframes` of the most recently registered keyframe
+    for i in range(1, len(keyframes)):
+        if i == j:
+            continue  # already registered as the bootstrap partner
         kf = keyframes[i]
         print(f"[sfm_engine] Resectioning keyframe {i + 1}/{len(keyframes)} (frame {kf['idx']}) ...")
 
@@ -223,4 +270,4 @@ def run_incremental_sfm(
 
     print(f"\n[sfm_engine] {len(poses)}/{len(keyframes)} keyframes registered, "
           f"{len(points3d)} map points.\n")
-    return poses, points3d
+    return poses, points3d, bootstrap_pair_idx

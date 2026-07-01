@@ -80,12 +80,11 @@ def run_benchmark(
     keyframes, K, cam_positions_gt = build_scene(seed, noise_px=noise_px, outlier_frac=outlier_frac)
 
     try:
-        poses, points3d = run_incremental_sfm(keyframes, K)
+        poses, points3d, boot_idx = run_incremental_sfm(keyframes, K)
     except RuntimeError as e:
         return {"error": str(e)}
 
     if use_bundle_adjust:
-        boot_idx = (keyframes[0]["idx"], keyframes[1]["idx"])
         poses, points3d = refine(
             poses, points3d, keyframes, K, fixed_indices=boot_idx, max_nfev=bundle_adjust_iters
         )

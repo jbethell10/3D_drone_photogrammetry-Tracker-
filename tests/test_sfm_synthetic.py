@@ -93,7 +93,7 @@ def main():
         keyframes.append({"idx": i, "obs": obs})
         print(f"  cam {i}: {len(obs)} points visible")
 
-    poses, points3d = run_incremental_sfm(keyframes, K, min_bootstrap_inliers=20, min_pnp_inliers=15)
+    poses, points3d, _boot_idx = run_incremental_sfm(keyframes, K, min_bootstrap_inliers=20, min_pnp_inliers=15)
 
     assert len(poses) == n_cams, f"Expected all {n_cams} cameras registered, got {len(poses)}"
 

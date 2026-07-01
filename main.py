@@ -111,14 +111,13 @@ def run(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     print("\n[Phase 2] Running incremental structure-from-motion ...")
-    poses, points3d = run_incremental_sfm(keyframes, K)
+    poses, points3d, boot_idx = run_incremental_sfm(keyframes, K)
     if len(points3d) == 0:
         print("[ERROR] No 3D points triangulated.")
         sys.exit(1)
 
     if not args.no_bundle_adjust:
         print("\n[Phase 3] Bundle adjustment ...")
-        boot_idx = (keyframes[0]["idx"], keyframes[1]["idx"])
         poses, points3d = refine(
             poses, points3d, keyframes, K, fixed_indices=boot_idx,
             max_nfev=args.bundle_adjust_iters,
