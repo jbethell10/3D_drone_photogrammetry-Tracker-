@@ -1,0 +1,2 @@
+timestamp,iteration,parameter_changed,hypothesis,cam_rms_error,n_cams_registered,n_cams_total,n_points,kept_reverted,git_commit
+2026-07-02T00:00:00,0,baseline,"Baseline before any tuning (noise_px=1.5, outlier_frac=0.08, seed=0)",0.45187,24,24,0,baseline,HEAD

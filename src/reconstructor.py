@@ -71,7 +71,6 @@ def remove_outliers(
 
 def estimate_normals(
     pcd: o3d.geometry.PointCloud,
-    search_radius: float = 0.1,
     max_nn: int = 30,
 ) -> o3d.geometry.PointCloud:
     """
@@ -81,23 +80,27 @@ def estimate_normals(
     which side of the surface is "outside". We estimate them by fitting
     a local plane to each point's neighbourhood.
 
+    Uses a pure k-nearest-neighbours search rather than a fixed radius:
+    the video-based sfm_engine's overall reconstruction scale is set by
+    whatever baseline the bootstrap keyframe pair happens to have, which
+    varies run to run (unlike a fixed absolute unit). A hardcoded radius
+    tuned for one run's scale can silently find near-zero neighbours on
+    a differently-scaled cloud, degenerating into garbage normals and a
+    Poisson mesh that stretches surface across noise. KNN search adapts
+    to whatever scale the cloud is actually in.
+
     Parameters
     ----------
     pcd : o3d.geometry.PointCloud
-    search_radius : float
-        Radius of the neighbourhood sphere used for plane fitting.
     max_nn : int
-        Maximum neighbours considered within the radius.
+        Number of nearest neighbours used for plane fitting.
 
     Returns
     -------
     pcd : o3d.geometry.PointCloud  (with normals populated)
     """
     pcd.estimate_normals(
-        search_param=o3d.geometry.KDTreeSearchParamHybrid(
-            radius=search_radius,
-            max_nn=max_nn,
-        )
+        search_param=o3d.geometry.KDTreeSearchParamKNN(knn=max_nn)
     )
 
     # Orient normals consistently so they all point "outward".
@@ -172,7 +175,7 @@ def reconstruct_mesh(points: np.ndarray) -> o3d.geometry.TriangleMesh:
     Parameters
     ----------
     points : np.ndarray  (N, 3)
-        Combined point cloud from geometry_engine.build_point_cloud.
+        Map point cloud from sfm_engine.run_incremental_sfm.
 
     Returns
     -------
