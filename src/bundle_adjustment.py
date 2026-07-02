@@ -86,7 +86,7 @@ def point_reprojection_rms(
     K: np.ndarray,
 ) -> dict[int, float]:
     """
-    Per-point RMS reprojection error across every keyframe that observes it.
+    Per-point median reprojection error across every keyframe that observes it.
 
     This catches a failure mode that spatial statistical outlier removal
     can't: a cluster of points that all drifted together during one arc of
@@ -95,25 +95,33 @@ def point_reprojection_rms(
     even though the whole cluster disagrees with the images that actually
     observed it. Reprojection error checks against that ground truth
     directly instead of inferring consistency from point-to-point spacing.
+
+    Uses the median rather than RMS across a point's observations: a point
+    can be seen by 20+ cameras, and RMS lets a single leftover bad
+    observation (e.g. one KLT mismatch, or one observation bundle
+    adjustment's own outlier-rejection pass didn't happen to touch) fail
+    an otherwise well-triangulated point -- one ~100px residual among 24
+    ~1px ones still pushes RMS to ~20px. The median is unmoved by a
+    minority of bad observations, matching what we actually want to ask:
+    "is this point's position basically right," not "does every single
+    observation of it agree perfectly."
     """
     fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
     observations = _build_observations(poses, points3d, keyframes)
 
-    sq_err_sum: dict[int, float] = {}
-    count: dict[int, int] = {}
+    errs_by_point: dict[int, list] = {}
     for cam_idx, tid, (u, v) in observations:
         R, t = poses[cam_idx]
         Xc = R @ points3d[tid] + t.ravel()
         if Xc[2] <= 1e-6:
-            err_sq = 1e6  # behind the camera -- definitely bad
+            err = 1e6  # behind the camera -- definitely bad
         else:
             u_hat = fx * Xc[0] / Xc[2] + cx
             v_hat = fy * Xc[1] / Xc[2] + cy
-            err_sq = (u_hat - u) ** 2 + (v_hat - v) ** 2
-        sq_err_sum[tid] = sq_err_sum.get(tid, 0.0) + err_sq
-        count[tid] = count.get(tid, 0) + 1
+            err = np.hypot(u_hat - u, v_hat - v)
+        errs_by_point.setdefault(tid, []).append(err)
 
-    return {tid: np.sqrt(sq_err_sum[tid] / count[tid]) for tid in sq_err_sum}
+    return {tid: float(np.median(errs)) for tid, errs in errs_by_point.items()}
 
 
 def refine(
