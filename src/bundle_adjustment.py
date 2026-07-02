@@ -188,4 +188,39 @@ def refine(
         print("  WARNING: robust pass hit its function-evaluation cap -- "
               "consider a higher --bundle-adjust-iters.")
 
-    return _unpack(result.x, n_free_cams, order_cams, order_pts, fixed_poses)
+    # Iterative observation-level outlier rejection: drop individual (not
+    # whole-point) observations whose residual is still large after the
+    # *joint* fit above, and refine once more. This is judged on evidence
+    # from the whole optimization working together, unlike an individual
+    # camera's own RANSAC call -- a point can keep its 23 good observations
+    # and lose only the 1 bad one, rather than an all-or-nothing keep/drop
+    # at the point level.
+    per_obs_err = np.linalg.norm(res1.reshape(-1, 2), axis=1)
+    obs_outlier_threshold = 10.0
+    keep_mask = per_obs_err <= obs_outlier_threshold
+    n_dropped = int((~keep_mask).sum())
+    print(f"  Observation-level cleanup: dropping {n_dropped}/{len(observations)} "
+          f"observations with residual > {obs_outlier_threshold}px ...")
+
+    if n_dropped == 0 or n_dropped == len(observations):
+        return _unpack(result.x, n_free_cams, order_cams, order_pts, fixed_poses)
+
+    observations2 = [obs for obs, keep in zip(observations, keep_mask) if keep]
+    J2 = lil_matrix((2 * len(observations2), n_params), dtype=bool)
+    for k, (cam_idx, tid, _) in enumerate(observations2):
+        r0 = 2 * k
+        if cam_idx in cam_index_of:
+            c0 = cam_index_of[cam_idx] * 6
+            J2[r0:r0 + 2, c0:c0 + 6] = True
+        p0 = n_free_cams * 6 + pt_index_of[tid] * 3
+        J2[r0:r0 + 2, p0:p0 + 3] = True
+
+    result2 = least_squares(
+        _residuals, result.x, jac_sparsity=J2, method="trf", loss="linear",
+        args=(n_free_cams, order_cams, order_pts, fixed_poses, K, observations2),
+        verbose=0, ftol=1e-10, xtol=1e-10, gtol=1e-10, max_nfev=max_nfev,
+    )
+    res2 = _residuals(result2.x, n_free_cams, order_cams, order_pts, fixed_poses, K, observations2)
+    print(f"  After cleanup pass: RMS {np.sqrt(np.mean(res2 ** 2)):.3f} px ({result2.message})")
+
+    return _unpack(result2.x, n_free_cams, order_cams, order_pts, fixed_poses)
