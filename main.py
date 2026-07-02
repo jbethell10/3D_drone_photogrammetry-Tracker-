@@ -71,7 +71,7 @@ def select_keyframes(video_path: str, max_dim: int, min_parallax: float,
         if frame_idx == 0:
             tracker.init(gray)
             obs = tracker.observations()
-            keyframes.append({"idx": frame_idx, "obs": obs})
+            keyframes.append({"idx": frame_idx, "obs": obs, "gray": gray})
             last_kf_obs = obs
             continue
 
@@ -82,7 +82,7 @@ def select_keyframes(video_path: str, max_dim: int, min_parallax: float,
 
         obs = tracker.observations()
         if median_parallax(last_kf_obs, obs) >= min_parallax:
-            keyframes.append({"idx": frame_idx, "obs": obs})
+            keyframes.append({"idx": frame_idx, "obs": obs, "gray": gray})
             last_kf_obs = obs
 
     return keyframes, K

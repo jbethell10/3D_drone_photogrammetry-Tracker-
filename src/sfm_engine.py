@@ -145,6 +145,92 @@ def resection(
     return R, tvec, len(inliers)
 
 
+_SIFT = None
+
+
+def _sift_features(gray: np.ndarray):
+    """Cached SIFT keypoints+descriptors for a keyframe's grayscale image."""
+    global _SIFT
+    if _SIFT is None:
+        _SIFT = cv2.SIFT_create(nfeatures=4000, contrastThreshold=0.02)
+    kp, desc = _SIFT.detectAndCompute(gray, None)
+    return kp, desc
+
+
+def wide_baseline_resection(
+    kf: dict,
+    ref_kf: dict,
+    points3d: dict[int, np.ndarray],
+    K: np.ndarray,
+    ratio_threshold: float = 0.75,
+    match_pixel_tol: float = 3.0,
+    reproj_error: float = 4.0,
+    min_inliers: int = 15,
+):
+    """
+    Fall back to wide-baseline SIFT matching when track-ID continuity has
+    broken down: `resection()` can only use correspondences where the same
+    KLT track ID survived from the map's founding observations all the way
+    to the current keyframe, but continuous reseeding can churn through the
+    entire tracked point population in a handful of keyframes even while
+    plenty of real, matchable surface stays in view the whole time -- the
+    physical points didn't go anywhere, only their ID numbers did.
+
+    Matches `kf`'s SIFT features against `ref_kf` (an already-registered
+    keyframe with a known pose), then for each match checks whether
+    `ref_kf`'s matched pixel lands within `match_pixel_tol` of one of
+    `ref_kf`'s own KLT-tracked observations that's already a map point --
+    if so, that gives a (2D in kf, 3D from points3d) correspondence usable
+    for PnP, bridging the two disconnected track segments at this keyframe.
+
+    Requires `kf["gray"]` and `ref_kf["gray"]` (raw grayscale frames);
+    returns None if unavailable, matching fails, or too few correspondences
+    survive. `ref_kf["gray"]`'s SIFT features are recomputed each call --
+    the caller is expected to only invoke this on resection() failure, so
+    it's not on the hot path.
+    """
+    if "gray" not in kf or "gray" not in ref_kf:
+        return None
+
+    ref_track_ids = [tid for tid in ref_kf["obs"] if tid in points3d]
+    if len(ref_track_ids) < min_inliers:
+        return None
+    ref_pts = np.float32([ref_kf["obs"][tid] for tid in ref_track_ids])
+
+    kp_new, desc_new = _sift_features(kf["gray"])
+    kp_ref, desc_ref = _sift_features(ref_kf["gray"])
+    if desc_new is None or desc_ref is None or len(kp_new) < 2 or len(kp_ref) < 2:
+        return None
+
+    flann = cv2.FlannBasedMatcher({"algorithm": 1, "trees": 5}, {"checks": 50})
+    knn = flann.knnMatch(desc_new, desc_ref, k=2)
+    good = [m for m, n in knn if m.distance < ratio_threshold * n.distance]
+    if len(good) < min_inliers:
+        return None
+
+    obj_pts, img_pts = [], []
+    for m in good:
+        ref_xy = np.array(kp_ref[m.trainIdx].pt)
+        dists = np.linalg.norm(ref_pts - ref_xy, axis=1)
+        j = np.argmin(dists)
+        if dists[j] <= match_pixel_tol:
+            obj_pts.append(points3d[ref_track_ids[j]])
+            img_pts.append(kp_new[m.queryIdx].pt)
+
+    if len(obj_pts) < min_inliers:
+        return None
+
+    ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+        np.float32(obj_pts), np.float32(img_pts), K, distCoeffs=None,
+        reprojectionError=reproj_error, confidence=0.999, iterationsCount=500,
+    )
+    if not ok or inliers is None or len(inliers) < min_inliers:
+        return None
+
+    R, _ = cv2.Rodrigues(rvec)
+    return R, tvec, len(inliers)
+
+
 def triangulate_new(
     obs_a: dict[int, tuple[float, float]],
     pose_a: tuple[np.ndarray, np.ndarray],
@@ -232,6 +318,32 @@ def choose_bootstrap_pair(
     return best
 
 
+def _wide_baseline_candidates(
+    keyframes: list[dict], poses: dict, last_good: int, max_candidates: int = 5
+) -> list[int]:
+    """
+    Keyframe-list indices of already-registered keyframes to try
+    wide-baseline matching against, most promising first: `last_good`
+    (temporally closest, most likely to share surface) then a handful of
+    others spread evenly across the registered set, in case even
+    `last_good` has no shared surface left (e.g. it's itself near the
+    start of a long stretch of track-ID churn).
+    """
+    idx_by_frame = {kf["idx"]: i for i, kf in enumerate(keyframes)}
+    registered = sorted({idx_by_frame[fidx] for fidx in poses if fidx in idx_by_frame})
+    if not registered:
+        return []
+
+    candidates = [last_good] if last_good in registered else []
+    step = max(1, len(registered) // max_candidates)
+    for k in registered[::step]:
+        if k not in candidates:
+            candidates.append(k)
+        if len(candidates) >= max_candidates:
+            break
+    return candidates
+
+
 def run_incremental_sfm(
     keyframes: list[dict],
     K: np.ndarray,
@@ -282,13 +394,29 @@ def run_incremental_sfm(
         print(f"[sfm_engine] Resectioning keyframe {i + 1}/{len(keyframes)} (frame {kf['idx']}) ...")
 
         result = resection(kf["obs"], points3d, K, min_inliers=min_pnp_inliers)
+        used_wide_baseline = False
+        if result is None:
+            # Track-ID continuity broke down (common well before a keyframe
+            # actually runs out of real matchable surface -- reseeding can
+            # churn through the tracked point population in a handful of
+            # keyframes). Try bridging via descriptor matching against
+            # already-registered keyframes before giving up on this one.
+            for cand_idx in _wide_baseline_candidates(keyframes, poses, last_good):
+                result = wide_baseline_resection(kf, keyframes[cand_idx], points3d, K)
+                if result is not None:
+                    used_wide_baseline = True
+                    print(f"  Track-based resection failed; wide-baseline match against "
+                          f"keyframe {cand_idx + 1} (frame {keyframes[cand_idx]['idx']}) succeeded.")
+                    break
+
         if result is None:
             print("  Resection failed -- skipping keyframe.")
             continue
 
         R, t, n_inliers = result
         poses[kf["idx"]] = (R, t)
-        print(f"  Resection ok: {n_inliers} inliers.")
+        print(f"  Resection ok: {n_inliers} inliers"
+              f"{' (wide-baseline fallback)' if used_wide_baseline else ''}.")
 
         ref_kf = keyframes[last_good]
         new_pts = triangulate_new(
